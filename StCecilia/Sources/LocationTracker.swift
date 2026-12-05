@@ -338,6 +338,12 @@ final class LocationTracker: NSObject {
         return (c.hour ?? 0) * 60 + (c.minute ?? 0)
     }
 
+    /// v88: seconds since Toronto midnight (Minutes Behind measurements).
+    private func torontoSecondsOfDay(_ date: Date) -> Int {
+        let c = torontoCalendar.dateComponents([.hour, .minute, .second], from: date)
+        return (c.hour ?? 0) * 3600 + (c.minute ?? 0) * 60 + (c.second ?? 0)
+    }
+
     private func id8(_ r: RideState) -> String {
         return String(r.rideId.prefix(8))
     }
@@ -515,6 +521,128 @@ final class LocationTracker: NSObject {
         }
     }
 
+    // MARK: - v88 Trip Summary
+    // One phone-side computation, one record: the followers and the
+    // phone card render trips/<deviceId>/<yyyy-MM-dd>/<rideId>
+    // verbatim, so the numbers are identical everywhere (spec D3/D7).
+    // The write is gated on config presence only — never on the
+    // follower-alerts toggle (P7); alertsOn rides as data (D10).
+    // St Cecilia has no timetable, so delaySec stays null (dash) by
+    // design (D5).
+
+    /// Follow Me accumulation rule (P2): the anchor is the last
+    /// gate-passing fix; a step counts only when longer than the
+    /// current fix's accuracy. Called for non-walk ride fixes only
+    /// (the walk branch in handleLocation returns first).
+    private func tripAccumulate(ride r: RideState, lat: Double, lng: Double, accuracy: Double) {
+        if accuracy < 0 || accuracy > 100 { return }
+        if r.tripHasAnchor {
+            let step = haversine(lat1: r.tripAnchorLat, lon1: r.tripAnchorLng, lat2: lat, lon2: lng)
+            if step > accuracy { r.tripTotalM += step }
+        }
+        r.tripAnchorLat = lat
+        r.tripAnchorLng = lng
+        r.tripHasAnchor = true
+        r.tripHasFix = true
+        // P8: event-driven persists plus a 250 m growth persist — a
+        // process death restores the counter as of the last persist,
+        // never zeroed. Per-fix persistence is rejected.
+        if r.tripTotalM - r.tripPersistMarkM >= 250 {
+            r.tripPersistMarkM = r.tripTotalM
+            if ride === r { persist() }
+        }
+    }
+
+    /// AM on-bus fire (P3): the D13 offset + start snapshot is
+    /// FIRST-fire only, persisted at the fire moment (the caller
+    /// persists); the delay re-measures at every fire (the
+    /// follower's rule).
+    private func tripOnBus(ride r: RideState, departed: RideStop) {
+        let now = Date()
+        if !r.tripOnBusTaken {
+            r.tripOnBusTaken = true
+            r.tripOffsetM = r.tripTotalM
+            r.tripSumStartTs = Int(now.timeIntervalSince1970 * 1000)
+        }
+        if let tm = departed.timeMin {
+            r.tripDelaySec = torontoSecondsOfDay(now) - tm * 60 - 60
+            r.tripHasDelay = true
+        }
+    }
+
+    /// PM arrival: delay = arrival − scheduled, no allowance; last wins.
+    private func tripOnArrival(ride r: RideState, stop: RideStop) {
+        if let tm = stop.timeMin {
+            r.tripDelaySec = torontoSecondsOfDay(Date()) - tm * 60
+            r.tripHasDelay = true
+        }
+    }
+
+    private func buildTripPayload(ride r: RideState, endReason: String, endTs: Int) -> [String: Any]? {
+        guard !r.rideId.isEmpty, r.startedAt != 0 else { return nil }
+        var rec: [String: Any] = [
+            "app": "stc",
+            "route": r.tab == "pm" ? "PM" : "AM",
+            "startTs": r.tripSumStartTs > 0 ? r.tripSumStartTs : r.startedAt,
+            "endTs": endTs,
+            "alertsOn": r.followerOn,
+            "endReason": endReason,
+        ]
+        if r.tripHasFix {
+            rec["distM"] = max(0, Int((r.tripTotalM - r.tripOffsetM).rounded()))
+        } else {
+            rec["distM"] = NSNull()
+        }
+        if r.tripHasDelay {
+            rec["delaySec"] = r.tripDelaySec
+        } else {
+            rec["delaySec"] = NSNull()
+        }
+        return rec
+    }
+
+    /// The ending write: freeze the record, PUT it, keep it for the
+    /// card. Fires exactly once per ride (the written flag, persisted
+    /// synchronously by the caller or by the persist below). A
+    /// cold-loaded subject whose persisted JSON predates v88 carries
+    /// no trip fields and is skipped — no fabricated records
+    /// (Android's writeTripRecordFromJson has() guard).
+    @discardableResult
+    private func writeTripRecord(ride r: RideState, endReason: String) -> Bool {
+        if r.tripWritten { return false }
+        if ride !== r, !r.tripFieldsPresent { return false }
+        guard let rec = buildTripPayload(ride: r, endReason: endReason,
+                                         endTs: Int(Date().timeIntervalSince1970 * 1000)) else { return false }
+        r.tripWritten = true
+        if ride === r { persist() }
+        putTripRecord(ride: r, rec: rec)
+        TripSummaryStore.store(rec)
+        nativeLog("SYS", "Trip summary written (\(endReason)) ride=\(id8(r))")
+        return true
+    }
+
+    /// Fire-and-forget PUT of the frozen record, composed like
+    /// chkPut (parent path = fbPath minus its last component). The
+    /// record's date key is the ride's Toronto START day, even though
+    /// D13 moves startTs to the on-bus time (P11).
+    private func putTripRecord(ride r: RideState, rec: [String: Any]) {
+        guard !r.fbBase.isEmpty, !r.fbPath.isEmpty, !r.deviceId.isEmpty else { return }
+        let parent = r.fbPath.split(separator: "/").dropLast().joined(separator: "/")
+        guard !parent.isEmpty else { return }
+        let startDay = torontoDayKey(Date(timeIntervalSince1970: Double(r.startedAt) / 1000))
+        let path = parent + "/trips/" + r.deviceId + "/" + startDay
+        let rid8 = String(r.rideId.prefix(8))
+        FirebaseClient.put(base: r.fbBase, path: path, tag: r.rideId, body: rec) { [weak self] code in
+            DispatchQueue.main.async {
+                if code == 200 {
+                    self?.nativeLog("SYS", "Trip record PUT (200) ride=\(rid8)")
+                } else {
+                    self?.nativeLog("SYS", "Trip record PUT FAILED code=\(code ?? -1) ride=\(rid8)")
+                }
+            }
+        }
+    }
+
     // MARK: - Settings acknowledgment (Phase 2)
 
     private static let settingsRevKey = "stcecilia_settings_rev"
@@ -603,6 +731,9 @@ final class LocationTracker: NSObject {
         // (c) An interrupted async ending (ending==true) is finalized.
         if subject.ending {
             if firstUnreached(subject) == -1 {
+                // v88 (P5): a reconcile-finalized ride writes its record
+                // from its persisted fields when the flag is unset.
+                writeTripRecord(ride: subject, endReason: "route-complete")
                 subject.ending = false
                 subject.completed = true
                 subject.completedAt = now
@@ -613,6 +744,7 @@ final class LocationTracker: NSObject {
                 markPositionInactive(ride: subject)
                 nativeLog("SNAP", snapLogLine(ride: subject, state: "completed"))
             } else {
+                writeTripRecord(ride: subject, endReason: "ending-finalized") // v88 (P5)
                 subject.ending = false
                 subject.ended = true
                 subject.endedAt = nowMs
@@ -629,6 +761,7 @@ final class LocationTracker: NSObject {
         }
         // (d) Active but every stop reached and not completed -> completed.
         if !skipGuarded, !subject.walkPhase, firstUnreached(subject) == -1 {
+            writeTripRecord(ride: subject, endReason: "route-complete") // v88 (P5)
             subject.completed = true
             subject.completedAt = now
             subject.revision += 1
@@ -709,6 +842,11 @@ final class LocationTracker: NSObject {
         }
         reconcile()
         var override = false
+        // v88: a schedule override's trip record is written AFTER the
+        // fresh ride is stamped (the stamp clears the card store, so
+        // the overridden ride's frozen payload is stored after the
+        // clear — the Android ordering).
+        var overrideSubject: RideState? = nil
         if let live = ride, !live.completed, !live.ended {
             if !scheduled {
                 // Manual start over a live ride: change NOTHING, resume it.
@@ -736,6 +874,7 @@ final class LocationTracker: NSObject {
             // the EndedStore, tear it down, then fall through to a fresh
             // create that must NOT clear that ended record.
             let old = live
+            overrideSubject = old // v88: trip record written post-stamp
             if old.scheduledRide { markSchedConsumed(page: old.tab) }
             old.ended = true
             old.endedAt = Int(Date().timeIntervalSince1970 * 1000)
@@ -760,6 +899,23 @@ final class LocationTracker: NSObject {
         }
         // Phase 4 ENABLE: a fresh ride starts with recovery credit available.
         r.recoveryCreditAvailable = true
+        // v88 fresh-start resets (P10): a fresh ride's trip state is
+        // zeroed here as well as in applyConfig, and the previous
+        // ride's card ends now (D8).
+        r.tripTotalM = 0
+        r.tripAnchorLat = 0
+        r.tripAnchorLng = 0
+        r.tripHasAnchor = false
+        r.tripHasFix = false
+        r.tripOnBusTaken = false
+        r.tripOffsetM = 0
+        r.tripSumStartTs = 0
+        r.tripDelaySec = 0
+        r.tripHasDelay = false
+        r.tripWritten = false
+        r.tripPersistMarkM = 0
+        r.tripFieldsPresent = true
+        TripSummaryStore.clear()
         r.rideId = UUID().uuidString
         r.startedAt = Int(Date().timeIntervalSince1970 * 1000)
         r.startSource = scheduled ? "schedule" : "manual"
@@ -774,6 +930,11 @@ final class LocationTracker: NSObject {
         r.scheduledRide = scheduled
         if !override { EndedStore.clear() }
         persist()
+        // v88: the overridden ride's record + card land after the
+        // stamp (and its card clear) above.
+        if let old = overrideSubject {
+            writeTripRecord(ride: old, endReason: "schedule-override")
+        }
         beginTracking()
         LiveActivityManager.shared.start(ride: r)
         nativeLog("SYS", "startRide: started stops=\(ride?.stops.count ?? 0)")
@@ -865,6 +1026,9 @@ final class LocationTracker: NSObject {
         guard today >= startDay else { return false }
         let nowMin = torontoMinutes(now)
         guard today > startDay || nowMin > off else { return false }
+        // v88: the schedule-off trip record, before stopRide()'s
+        // clears (its own "manual" write then no-ops on the flag).
+        writeTripRecord(ride: r, endReason: "schedule-off")
         nativeLog("SCHED", "off-stop ride=\(String(r.rideId.prefix(8))) tab=\(r.tab) off=\(off) now=\(nowMin)")
         postOffStopNotification()
         stopRide()
@@ -957,6 +1121,9 @@ final class LocationTracker: NSObject {
         persist()
         nativeLog("SKIP", "skipped next stop \(r.stops[idx].label) ride=\(id8(r))")
         if firstUnreached(r) == -1 {
+            // v88: the record is this ending's closing signal — frozen
+            // (and the flag set) before the ended record is saved.
+            writeTripRecord(ride: r, endReason: "skip-final")
             r.ended = true
             r.endedAt = Int(Date().timeIntervalSince1970 * 1000)
             r.endReason = "skip-final"
@@ -990,6 +1157,10 @@ final class LocationTracker: NSObject {
             runGotOffEnding(ride: ending, devTag: devTag)
             return
         }
+        // v88 (B1): freeze the record + card BEFORE the clears below
+        // (the skip-final precedent: finalize state before teardown).
+        // The card store is deliberately not among the stores cleared.
+        writeTripRecord(ride: ending, endReason: "manual")
         if ending.scheduledRide { markSchedConsumed(page: ending.tab) }
         LiveActivityManager.shared.end(rideId: ending.rideId)
         markPositionInactive(ride: ending)
@@ -1190,6 +1361,12 @@ final class LocationTracker: NSObject {
             snap["endedAt"] = r.endedAt
             snap["endReason"] = r.endReason
         }
+        // v88: the frozen trip record rides the snapshot — the driver
+        // page renders its Trip Summary card from this exact payload
+        // (the same object the followers render from trips/).
+        if let rec = TripSummaryStore.load() {
+            snap["tripSummary"] = rec
+        }
         return snap
     }
 
@@ -1389,6 +1566,21 @@ final class LocationTracker: NSObject {
             cfg.revision = r.revision
             // Same ride continuing: its recovery credit carries over.
             cfg.recoveryCreditAvailable = r.recoveryCreditAvailable
+            // v88 (P10): the trip state carries over too — every trip
+            // field is in all three applyConfig lists.
+            cfg.tripTotalM = r.tripTotalM
+            cfg.tripAnchorLat = r.tripAnchorLat
+            cfg.tripAnchorLng = r.tripAnchorLng
+            cfg.tripHasAnchor = r.tripHasAnchor
+            cfg.tripHasFix = r.tripHasFix
+            cfg.tripOnBusTaken = r.tripOnBusTaken
+            cfg.tripOffsetM = r.tripOffsetM
+            cfg.tripSumStartTs = r.tripSumStartTs
+            cfg.tripDelaySec = r.tripDelaySec
+            cfg.tripHasDelay = r.tripHasDelay
+            cfg.tripWritten = r.tripWritten
+            cfg.tripPersistMarkM = r.tripPersistMarkM
+            cfg.tripFieldsPresent = r.tripFieldsPresent
         } else {
             // No merge: identity must not leak in from the incoming JSON
             // (a stored schedule config is serialized via toJSON and can
@@ -1404,6 +1596,23 @@ final class LocationTracker: NSObject {
             // No merge: recovery credit must not leak in from the
             // incoming JSON either — a fresh ride has credit available.
             cfg.recoveryCreditAvailable = true
+            // v88 (P10): no merge — the trip state must not leak in
+            // from the incoming JSON either (a stored schedule config
+            // is serialized via toJSON and can carry a previous
+            // ride's trip fields). Zeroed; v88 manages them from here.
+            cfg.tripTotalM = 0
+            cfg.tripAnchorLat = 0
+            cfg.tripAnchorLng = 0
+            cfg.tripHasAnchor = false
+            cfg.tripHasFix = false
+            cfg.tripOnBusTaken = false
+            cfg.tripOffsetM = 0
+            cfg.tripSumStartTs = 0
+            cfg.tripDelaySec = 0
+            cfg.tripHasDelay = false
+            cfg.tripWritten = false
+            cfg.tripPersistMarkM = 0
+            cfg.tripFieldsPresent = true
         }
         ride = cfg
         ScheduleManager.shared.apply(config: cfg)
@@ -1454,6 +1663,10 @@ final class LocationTracker: NSObject {
         // Keep the state marked completed (with a timestamp) instead of
         // deleting it, so the WebView can show the arrived UI on resume.
         if let r = ride {
+            // v88 (B1): freeze the record + card first — the card
+            // serves from TripSummaryStore, not from this completed
+            // state (which expires after 60 s).
+            writeTripRecord(ride: r, endReason: "route-complete")
             r.completed = true
             r.completedAt = Date()
             r.revision += 1
@@ -1498,6 +1711,10 @@ final class LocationTracker: NSObject {
             }
             return
         }
+
+        // v88 Trip Summary: accumulate from every non-walk ride fix
+        // (P2 — the hook sits below the walk-phase return on purpose).
+        tripAccumulate(ride: r, lat: lat, lng: lng, accuracy: accuracy)
 
         var idx = firstUnreached(r)
         var snappedThisFix = false
@@ -1709,6 +1926,10 @@ final class LocationTracker: NSObject {
                         nativeLog("NTFY", "Suppressed on-bus (follower alerts off): \(msg)")
                     }
                     onBusStop = next.label
+                    // v88 (P3): D13 snapshot + AM delay measure,
+                    // persisted at the fire moment.
+                    tripOnBus(ride: r, departed: stop)
+                    persist()
                     pushSync(toast: nil)
                 }
             }
@@ -1835,6 +2056,9 @@ final class LocationTracker: NSObject {
         onBusStop = nil
         let stop = r.stops[idx]
         stop.reached = true
+        // v88: PM delay, measured at the arrival (no allowance,
+        // last non-null wins).
+        if r.tab == "pm" { tripOnArrival(ride: r, stop: stop) }
         // Phase 4 ENABLE: a genuine GPS arrival REGAINS the ride's
         // recovery credit (persisted by this function's persist()
         // below). No other marking path regains it.
@@ -1889,6 +2113,11 @@ final class LocationTracker: NSObject {
                     // the walk-home phase instead of ending the ride;
                     // the ending runs at the true end (runGotOffEnding).
                     guard let self = self else { return }
+                    // v88 (P1): freeze + write the trip record HERE, at
+                    // the got-off moment — before the walk phase defers
+                    // the ending to home arrival (D2/D9 freeze). The
+                    // written flag prevents any re-write at home arrival.
+                    self.writeTripRecord(ride: r, endReason: "got-off")
                     if self.hasHomePoint(ride: r) {
                         self.enterWalkPhase(ride: r)
                     } else {
@@ -2882,6 +3111,9 @@ final class LocationTracker: NSObject {
         let nowMs = Int(Date().timeIntervalSince1970 * 1000)
         guard nowMs - r.startedAt >= 900_000 else { return false }
         nativeLog("SLC", "abandon ride=\(String(r.rideId.prefix(8))) trigger=\(r.startTrigger.isEmpty ? "slc" : r.startTrigger) - no stop reached in 15 min")
+        // v88: the abandon is an ending like any other — freeze the
+        // record + card before the ended record is saved below.
+        writeTripRecord(ride: r, endReason: "slc-abandon")
         postAbandonNotification()
         r.ended = true
         r.endedAt = nowMs

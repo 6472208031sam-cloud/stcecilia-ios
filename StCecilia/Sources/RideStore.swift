@@ -9,6 +9,10 @@ final class RideStop {
     var lng: Double
     var radius: Double
     var acc: Double?          // per-stop accuracy limit; nil -> 50 m default
+    // v88 (P6): scheduled time from the ride config (Toronto minutes
+    // since midnight, carried as `timeMin`); nil/absent -> no time,
+    // so delaySec stays null. St Cecilia configs normally carry null.
+    var timeMin: Int?
     var reached = false
     var skipped = false
 
@@ -23,6 +27,11 @@ final class RideStop {
             acc = a
         } else if let a = json["acc"] as? Int {
             acc = Double(a)
+        }
+        if let t = json["timeMin"] as? Int {
+            timeMin = t
+        } else if let t = json["timeMin"] as? Double {
+            timeMin = Int(t)
         }
         reached = json["reached"] as? Bool ?? false
         skipped = json["skipped"] as? Bool ?? false
@@ -40,6 +49,11 @@ final class RideStop {
             "skipped": skipped
         ]
         d["acc"] = acc ?? NSNull()
+        if let tm = timeMin {
+            d["timeMin"] = tm
+        } else {
+            d["timeMin"] = NSNull()
+        }
         return d
     }
 }
@@ -116,6 +130,30 @@ final class RideState {
     /// kept (not deleted) so the WebView can show the arrived UI on resume.
     var completed = false
     var completedAt: Date?
+    // v88 Trip Summary: distance accumulation + frozen-record state.
+    // One phone-side computation, one record: at the ending the tracker
+    // writes trips/<deviceId>/<yyyy-MM-dd>/<rideId> and freezes the same
+    // payload into TripSummaryStore for the phone card, so the followers
+    // and the phone render identical numbers (spec D3/D7). St Cecilia
+    // has no timetable, so tripHasDelay stays false and delaySec writes
+    // null (dash) by design (D5).
+    var tripTotalM = 0.0            // accumulated metres (all ride fixes)
+    var tripAnchorLat = 0.0         // last gate-passing fix (the anchor)
+    var tripAnchorLng = 0.0
+    var tripHasAnchor = false
+    var tripHasFix = false          // any gate-passing fix seen (D11)
+    var tripOnBusTaken = false      // D13 first-on-bus snapshot taken
+    var tripOffsetM = 0.0           // total at the first on-bus fire
+    var tripSumStartTs: Int = 0     // epoch ms of the first on-bus fire
+    var tripDelaySec: Int = 0
+    var tripHasDelay = false
+    var tripWritten = false         // the record write fires exactly once
+    var tripPersistMarkM = 0.0      // total at the last persist (P8)
+    /// True when this state was decoded from JSON that carries the v88
+    /// trip keys. A pre-v88 persisted ride has none: reconcile() must
+    /// not fabricate a record for it (Android's has("tripTotalM")
+    /// guard). Not itself persisted — toJSON always emits the keys.
+    var tripFieldsPresent = true
 
     init() {}
 
@@ -184,6 +222,49 @@ final class RideState {
         // Missing field (v41-persisted ride) -> credit available.
         recoveryCreditAvailable = json["recoveryCreditAvailable"] as? Bool ?? true
         completed = json["completed"] as? Bool ?? false
+        // v88 Trip Summary state (absent keys -> a pre-v88 ride: zeroed,
+        // and tripFieldsPresent stays false so no record is fabricated).
+        tripFieldsPresent = json["tripTotalM"] != nil
+        if let v = json["tripTotalM"] as? Double {
+            tripTotalM = v
+        } else if let v = json["tripTotalM"] as? Int {
+            tripTotalM = Double(v)
+        }
+        if let v = json["tripAnchorLat"] as? Double {
+            tripAnchorLat = v
+        } else if let v = json["tripAnchorLat"] as? Int {
+            tripAnchorLat = Double(v)
+        }
+        if let v = json["tripAnchorLng"] as? Double {
+            tripAnchorLng = v
+        } else if let v = json["tripAnchorLng"] as? Int {
+            tripAnchorLng = Double(v)
+        }
+        tripHasAnchor = json["tripHasAnchor"] as? Bool ?? false
+        tripHasFix = json["tripHasFix"] as? Bool ?? false
+        tripOnBusTaken = json["tripOnBusTaken"] as? Bool ?? false
+        if let v = json["tripOffsetM"] as? Double {
+            tripOffsetM = v
+        } else if let v = json["tripOffsetM"] as? Int {
+            tripOffsetM = Double(v)
+        }
+        if let v = json["tripSumStartTs"] as? Int {
+            tripSumStartTs = v
+        } else if let v = json["tripSumStartTs"] as? Double {
+            tripSumStartTs = Int(v)
+        }
+        if let v = json["tripDelaySec"] as? Int {
+            tripDelaySec = v
+        } else if let v = json["tripDelaySec"] as? Double {
+            tripDelaySec = Int(v)
+        }
+        tripHasDelay = json["tripHasDelay"] as? Bool ?? false
+        tripWritten = json["tripWritten"] as? Bool ?? false
+        if let v = json["tripPersistMarkM"] as? Double {
+            tripPersistMarkM = v
+        } else if let v = json["tripPersistMarkM"] as? Int {
+            tripPersistMarkM = Double(v)
+        }
         if let ms = json["completedAt"] as? Double {
             completedAt = Date(timeIntervalSince1970: ms / 1000)
         } else if let ms = json["completedAt"] as? Int {
@@ -233,6 +314,20 @@ final class RideState {
             "recoveryCreditAvailable": recoveryCreditAvailable,
             "completed": completed,
             "completedAt": completedAt.map { $0.timeIntervalSince1970 * 1000 } ?? NSNull(),
+            // v88 Trip Summary state — written always, so pre-v88 states
+            // are distinguishable by the absence of these keys.
+            "tripTotalM": tripTotalM,
+            "tripAnchorLat": tripAnchorLat,
+            "tripAnchorLng": tripAnchorLng,
+            "tripHasAnchor": tripHasAnchor,
+            "tripHasFix": tripHasFix,
+            "tripOnBusTaken": tripOnBusTaken,
+            "tripOffsetM": tripOffsetM,
+            "tripSumStartTs": tripSumStartTs,
+            "tripDelaySec": tripDelaySec,
+            "tripHasDelay": tripHasDelay,
+            "tripWritten": tripWritten,
+            "tripPersistMarkM": tripPersistMarkM,
             "stops": stops.map { $0.toJSON() }
         ]
     }
@@ -350,6 +445,58 @@ enum EndedStore {
             return nil
         }
         return RideState(json: obj)
+    }
+
+    static func clear() {
+        if let url = fileURL {
+            try? FileManager.default.removeItem(at: url)
+        }
+        UserDefaults.standard.removeObject(forKey: key)
+    }
+}
+
+/// v88: persists the frozen Trip Summary record — the exact payload
+/// written to trips/<deviceId>/<yyyy-MM-dd>/<rideId> — as the phone
+/// card's source (B1/D8). Same atomic-file pattern as RideStore /
+/// EndedStore. Written by EVERY ending; cleared when a new ride is
+/// stamped; replaced only by a record with a later endTs, so an older
+/// ride's late write can't clobber a newer card. Deliberately NOT
+/// cleared by stopRide() or the completed-state expiry: the card
+/// outlives every ending until the next ride starts.
+enum TripSummaryStore {
+    private static let key = "stcecilia_trip_summary"
+
+    private static var fileURL: URL? {
+        guard let dir = try? FileManager.default.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true) else { return nil }
+        return dir.appendingPathComponent(key + ".json")
+    }
+
+    static func store(_ rec: [String: Any]) {
+        if let existing = load(),
+           let e = (existing["endTs"] as? NSNumber)?.intValue,
+           let n = (rec["endTs"] as? NSNumber)?.intValue, e > n { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: rec),
+              let url = fileURL else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    static func load() -> [String: Any]? {
+        if let url = fileURL, FileManager.default.fileExists(atPath: url.path) {
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            return decode(data)
+        }
+        guard let data = UserDefaults.standard.data(forKey: key) else { return nil }
+        return decode(data)
+    }
+
+    private static func decode(_ data: Data) -> [String: Any]? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data),
+              let dict = obj as? [String: Any] else { return nil }
+        return dict
     }
 
     static func clear() {
