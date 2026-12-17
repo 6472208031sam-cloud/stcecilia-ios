@@ -260,6 +260,37 @@ final class LocationTracker: NSObject {
         }
     }
 
+    /// v89 (F1): LogUploader's outcome line. nativeLog is
+    /// main-thread-only by convention, so hop like schedLog — and
+    /// force-flush after the write: the outcome line is the durable
+    /// evidence of the send, and a kill inside the 50-line/5 s flush
+    /// window must not lose it while the settle still succeeds.
+    func logUploadOutcomeLog(_ msg: String) {
+        if Thread.isMainThread {
+            nativeLog("SYS", msg)
+            flushLogsIfDue(force: true)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.nativeLog("SYS", msg)
+                self?.flushLogsIfDue(force: true)
+            }
+        }
+    }
+
+    /// v89: tells the page a native log-upload outcome landed so it
+    /// drains + settles now instead of at the next snapshot. Same
+    /// guarded-eval pattern as nativeFinished; a no-op when the page
+    /// is absent (the outcome file waits for the load drain).
+    func nudgeLogSendOutcome() {
+        if Thread.isMainThread {
+            jsEval?("if (typeof nativeLogSendOutcome === 'function') { try { nativeLogSendOutcome(); } catch(e){} }")
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.jsEval?("if (typeof nativeLogSendOutcome === 'function') { try { nativeLogSendOutcome(); } catch(e){} }")
+            }
+        }
+    }
+
     /// Set by ViewController: evaluates JS in the page.
     var jsEval: ((String) -> Void)?
     /// Called when a permission-deferred ride auto-starts.
@@ -615,32 +646,55 @@ final class LocationTracker: NSObject {
                                          endTs: Int(Date().timeIntervalSince1970 * 1000)) else { return false }
         r.tripWritten = true
         if ride === r { persist() }
+        // v89 (P3): an older ride's unlanded record gets its retry
+        // before this write takes the one pending slot.
+        retryPendingTripRecord(exceptRideId: r.rideId)
         putTripRecord(ride: r, rec: rec)
-        TripSummaryStore.store(rec)
+        TripSummaryStore.store(rec, dateKey: torontoDayKey(Date(timeIntervalSince1970: Double(r.startedAt) / 1000)))
         nativeLog("SYS", "Trip summary written (\(endReason)) ride=\(id8(r))")
         return true
     }
 
-    /// Fire-and-forget PUT of the frozen record, composed like
-    /// chkPut (parent path = fbPath minus its last component). The
-    /// record's date key is the ride's Toronto START day, even though
-    /// D13 moves startTs to the on-bus time (P11).
+    /// PUT of the frozen record, composed like chkPut (parent path =
+    /// fbPath minus its last component). The record's date key is
+    /// the ride's Toronto START day, even though D13 moves startTs
+    /// to the on-bus time (P11). v89 (P3): the record is persisted
+    /// to the pending slot BEFORE the PUT and cleared only on HTTP
+    /// 200 — the written flag is already durable by then, so
+    /// without the slot a process death mid-PUT would lose the
+    /// record for good.
     private func putTripRecord(ride r: RideState, rec: [String: Any]) {
         guard !r.fbBase.isEmpty, !r.fbPath.isEmpty, !r.deviceId.isEmpty else { return }
         let parent = r.fbPath.split(separator: "/").dropLast().joined(separator: "/")
         guard !parent.isEmpty else { return }
         let startDay = torontoDayKey(Date(timeIntervalSince1970: Double(r.startedAt) / 1000))
         let path = parent + "/trips/" + r.deviceId + "/" + startDay
-        let rid8 = String(r.rideId.prefix(8))
-        FirebaseClient.put(base: r.fbBase, path: path, tag: r.rideId, body: rec) { [weak self] code in
+        TripPendingStore.save(rideId: r.rideId, base: r.fbBase, path: path, payload: rec)
+        sendPendingTrip(rideId: r.rideId, base: r.fbBase, path: path, payload: rec)
+    }
+
+    private func sendPendingTrip(rideId: String, base: String, path: String, payload: [String: Any]) {
+        let rid8 = String(rideId.prefix(8))
+        FirebaseClient.put(base: base, path: path, tag: rideId, body: payload) { [weak self] code in
             DispatchQueue.main.async {
                 if code == 200 {
+                    TripPendingStore.clear(rideId: rideId)
                     self?.nativeLog("SYS", "Trip record PUT (200) ride=\(rid8)")
                 } else {
                     self?.nativeLog("SYS", "Trip record PUT FAILED code=\(code ?? -1) ride=\(rid8)")
                 }
             }
         }
+    }
+
+    /// v89 (P3): re-PUTs the pending slot's record (idempotent —
+    /// same rideId, same payload). Called at launch (restore) and
+    /// before a new ending write takes the slot.
+    private func retryPendingTripRecord(exceptRideId: String? = nil) {
+        guard let pending = TripPendingStore.load() else { return }
+        if let except = exceptRideId, pending.rideId == except { return }
+        nativeLog("SYS", "Trip record retry ride=\(String(pending.rideId.prefix(8)))")
+        sendPendingTrip(rideId: pending.rideId, base: pending.base, path: pending.path, payload: pending.payload)
     }
 
     // MARK: - Settings acknowledgment (Phase 2)
@@ -902,6 +956,11 @@ final class LocationTracker: NSObject {
         // v88 fresh-start resets (P10): a fresh ride's trip state is
         // zeroed here as well as in applyConfig, and the previous
         // ride's card ends now (D8).
+        // v89 (P1): the clear below is tier-aware — a Tier A
+        // (real-ride) card survives the stamp so a stub ride
+        // starting now cannot erase it before its store is judged;
+        // the snapshot attach gating (!active) keeps the retained
+        // card off screen for the whole ride.
         r.tripTotalM = 0
         r.tripAnchorLat = 0
         r.tripAnchorLng = 0
@@ -915,7 +974,7 @@ final class LocationTracker: NSObject {
         r.tripWritten = false
         r.tripPersistMarkM = 0
         r.tripFieldsPresent = true
-        TripSummaryStore.clear()
+        TripSummaryStore.clearForRideStart()
         r.rideId = UUID().uuidString
         r.startedAt = Int(Date().timeIntervalSince1970 * 1000)
         r.startSource = scheduled ? "schedule" : "manual"
@@ -1364,7 +1423,12 @@ final class LocationTracker: NSObject {
         // v88: the frozen trip record rides the snapshot — the driver
         // page renders its Trip Summary card from this exact payload
         // (the same object the followers render from trips/).
-        if let rec = TripSummaryStore.load() {
+        // v89 (P1): attach only when no ride is active. A Tier A
+        // card now survives ride starts (tier-aware clear), and
+        // without this gate it would render throughout the next
+        // live ride; the got-off reveal (D9) is preserved because
+        // an ended snapshot is served with active=false.
+        if !active, let rec = TripSummaryStore.load() {
             snap["tripSummary"] = rec
         }
         return snap
@@ -1531,6 +1595,9 @@ final class LocationTracker: NSObject {
         // Phase 2: reconcile the stored state before anything resumes it —
         // a stale / legacy / interrupted-ending ride never comes back live.
         reconcile()
+        // v89 (P3): a trip record whose PUT never landed gets its
+        // retry at launch, ride or no ride.
+        retryPendingTripRecord()
         guard let r = RideStore.load(), !r.stops.isEmpty, !r.completed else { return }
         ride = r
         // Phase 4 ENABLE: arm the one-shot recovery evaluation

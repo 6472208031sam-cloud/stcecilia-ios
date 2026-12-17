@@ -83,7 +83,41 @@ final class NativeBridge {
           }
           var r = call('downloadLogsPresent', filename);
           return (typeof r === 'string') ? r : '';
-        }
+        },
+        logUpload: function(metaJson, bodyJson) {
+          // v89: hand the composed slot record to native for a
+          // background URLSession upload (the page fetch dies when
+          // iOS suspends the app at a ride ending). Same chunked
+          // pattern as downloadLogs; chunks are surrogate-safe
+          // (never split a UTF-16 pair) and the meta carries the
+          // body's UTF-8 byte count for native's commit check.
+          // Returns 'started' | 'duplicate' | 'error'; the page
+          // falls back to its fetch path on 'error'.
+          var meta;
+          try { meta = JSON.parse(metaJson); } catch (e) { return 'error'; }
+          if (!meta || typeof bodyJson !== 'string') return 'error';
+          try { meta.bodyBytes = new TextEncoder().encode(bodyJson).length; } catch (e) { return 'error'; }
+          if (call('logUploadBegin', JSON.stringify(meta)) !== true) return 'error';
+          var CH = 24000;
+          var pos = 0;
+          while (pos < bodyJson.length) {
+            var end = Math.min(bodyJson.length, pos + CH);
+            if (end < bodyJson.length) {
+              var c = bodyJson.charCodeAt(end - 1);
+              if (c >= 0xD800 && c <= 0xDBFF) end -= 1;
+            }
+            if (call('logUploadChunk', bodyJson.slice(pos, end)) !== true) return 'error';
+            pos = end;
+          }
+          var r = call('logUploadCommit');
+          return (typeof r === 'string') ? r : 'error';
+        },
+        getPendingLogOutcomes: function() {
+          var r = call('getPendingLogOutcomes');
+          return (r && typeof r.length === 'number') ? r : [];
+        },
+        ackLogOutcome: function(settleId) { call('ackLogOutcome', settleId); },
+        cancelPendingLogUploads: function() { call('cancelPendingLogUploads'); }
       };
     })();
     """
@@ -143,6 +177,20 @@ final class NativeBridge {
             // Legacy v47 single-shot path (packed "filename\ntext").
             guard let a = arg, let nl = a.firstIndex(of: "\n") else { return jsonResponse("Download failed.") }
             return jsonResponse(Self.presentLogShare(filename: String(a[a.startIndex..<nl]), text: String(a[a.index(after: nl)...])))
+        case "logUploadBegin":
+            // v89: open a native background-upload handoff (meta JSON).
+            return jsonResponse(LogUploader.shared.begin(metaJson: arg))
+        case "logUploadChunk":
+            return jsonResponse(LogUploader.shared.chunk(arg))
+        case "logUploadCommit":
+            // "started" | "duplicate" | "error" (see LogUploader).
+            return jsonResponse(LogUploader.shared.commit())
+        case "getPendingLogOutcomes":
+            return jsonResponse(LogUploader.shared.pendingOutcomes())
+        case "ackLogOutcome":
+            return jsonResponse(LogUploader.shared.ackOutcome(settleId: arg))
+        case "cancelPendingLogUploads":
+            return jsonResponse(LogUploader.shared.cancelPending())
         default:
             return jsonResponse(nil)
         }

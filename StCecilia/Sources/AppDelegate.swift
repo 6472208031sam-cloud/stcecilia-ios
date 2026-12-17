@@ -15,6 +15,11 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             Self.handleAppRefresh(task)
         }
         Self.scheduleAppRefresh()
+        // v89: reconnect the background log-upload session (creates
+        // it when committed uploads exist, re-creates uploads whose
+        // tasks vanished). Independent of the window — completions
+        // during a background relaunch write outcome files only.
+        LogUploader.shared.reconcileAtLaunch()
         // Resume a persisted ride if the app was terminated mid-ride
         // (mirrors Android's START_STICKY service restart).
         LocationTracker.shared.restore()
@@ -162,5 +167,22 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
 
     func applicationDidEnterBackground(_ application: UIApplication) {
         Self.scheduleAppRefresh()
+    }
+
+    // MARK: - Background log upload (v89)
+
+    /// iOS relaunched the app because background log-upload events
+    /// are waiting. The completion handler is stored by LogUploader
+    /// and called exactly once after the events drain
+    /// (urlSessionDidFinishEvents) — skipping it makes iOS
+    /// deprioritise future background launches of this app.
+    func application(_ application: UIApplication,
+                     handleEventsForBackgroundURLSession identifier: String,
+                     completionHandler: @escaping () -> Void) {
+        guard identifier == LogUploader.sessionIdentifier else {
+            completionHandler()
+            return
+        }
+        LogUploader.shared.handleBackgroundEvents(completionHandler: completionHandler)
     }
 }

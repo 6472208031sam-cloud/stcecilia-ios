@@ -463,6 +463,21 @@ enum EndedStore {
 /// ride's late write can't clobber a newer card. Deliberately NOT
 /// cleared by stopRide() or the completed-state expiry: the card
 /// outlives every ending until the next ride starts.
+///
+/// v89 (P1, stub phone-card parity): the replace rule is tier-aware,
+/// mirroring the followers' two-tier preference so phone and follower
+/// keep showing the same ride. A Tier B (stub) record never replaces
+/// a Tier A (real-ride) card in the same contest (same Toronto
+/// start-day dateKey + same route); within a tier the later endTs
+/// wins; cross-contest keeps the endTs rule. The tier-aware clear at
+/// ride start (clearForRideStart) retains a Tier A card so the store
+/// guard has something to defend, and the snapshot attach gating
+/// (!active) keeps the retained card off screen during rides. A lone
+/// stub (no Tier A stored) still stores and shows — the B-A1 couch
+/// proof is unaffected. The contest dateKey (the ride's Toronto
+/// START day, P11) and route are persisted beside the payload at
+/// store time; the guard never derives the date from the payload's
+/// D13-adjusted startTs.
 enum TripSummaryStore {
     private static let key = "stcecilia_trip_summary"
 
@@ -475,16 +490,102 @@ enum TripSummaryStore {
         return dir.appendingPathComponent(key + ".json")
     }
 
-    static func store(_ rec: [String: Any]) {
-        if let existing = load(),
-           let e = (existing["endTs"] as? NSNumber)?.intValue,
-           let n = (rec["endTs"] as? NSNumber)?.intValue, e > n { return }
-        guard let data = try? JSONSerialization.data(withJSONObject: rec),
+    private static func intVal(_ v: Any?) -> Int {
+        if let n = v as? NSNumber { return n.intValue }
+        if let i = v as? Int { return i }
+        if let d = v as? Double { return Int(d) }
+        return 0
+    }
+
+    private static func endTs(of payload: [String: Any]) -> Int {
+        return intVal(payload["endTs"])
+    }
+
+    /// Toronto day key for the legacy-payload migration fallback
+    /// only (StC has no bare torontoTimeZone helper — the calendar
+    /// is built inline, the LocationTracker torontoCalendar shape).
+    private static func legacyDayKey(_ epochMs: Int) -> String {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "America/Toronto")!
+        let c = cal.dateComponents([.year, .month, .day],
+                                   from: Date(timeIntervalSince1970: Double(epochMs) / 1000))
+        return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+    }
+
+    /// The shared two-tier rule (one definition across followers and
+    /// card stores): Tier A = a real ride — not an SLC abandon, and
+    /// substance of >= 180 s or >= 250 m, with a 60 s / 100 m floor
+    /// for natural completions. distM null/absent counts as 0 for
+    /// tiering; duration still carries GPS-failure rides.
+    static func isTierA(_ payload: [String: Any]) -> Bool {
+        let endReason = payload["endReason"] as? String ?? ""
+        if endReason == "slc-abandon" { return false }
+        let durationSec = Double(max(0, endTs(of: payload) - intVal(payload["startTs"]))) / 1000.0
+        let distM = intVal(payload["distM"])
+        if durationSec >= 180 || distM >= 250 { return true }
+        let natural = endReason == "route-complete" || endReason == "got-off"
+            || endReason == "skip-final" || endReason == "schedule-override"
+        return natural && (durationSec >= 60 || distM >= 100)
+    }
+
+    /// The stored card with its contest identity. Legacy v88 files
+    /// hold the bare payload: their contest derives from the
+    /// payload (route + startTs day) as a one-time migration
+    /// fallback; every v89 store persists both explicitly.
+    private struct Card {
+        var payload: [String: Any]
+        var dateKey: String
+        var route: String
+    }
+
+    private static func loadCard() -> Card? {
+        guard let obj = loadRaw() else { return nil }
+        if let payload = obj["payload"] as? [String: Any] {
+            return Card(payload: payload,
+                        dateKey: obj["dateKey"] as? String ?? "",
+                        route: obj["route"] as? String ?? (payload["route"] as? String ?? ""))
+        }
+        // Legacy bare payload (pre-v89 store file).
+        return Card(payload: obj,
+                    dateKey: legacyDayKey(intVal(obj["startTs"])),
+                    route: obj["route"] as? String ?? "")
+    }
+
+    static func store(_ rec: [String: Any], dateKey: String) {
+        let route = rec["route"] as? String ?? ""
+        if let stored = loadCard() {
+            let sameContest = stored.dateKey == dateKey && stored.route == route
+            let storedA = isTierA(stored.payload)
+            let incomingA = isTierA(rec)
+            if sameContest {
+                if storedA && !incomingA { return }
+                if !(incomingA && !storedA) && endTs(of: stored.payload) > endTs(of: rec) { return }
+            } else if endTs(of: stored.payload) > endTs(of: rec) { return }
+        }
+        let wrapper: [String: Any] = [
+            "v": 1,
+            "dateKey": dateKey,
+            "route": route,
+            "payload": rec
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: wrapper),
               let url = fileURL else { return }
         try? data.write(to: url, options: .atomic)
     }
 
     static func load() -> [String: Any]? {
+        return loadCard()?.payload
+    }
+
+    /// Tier-aware clear at ride start (P1): a Tier A card survives
+    /// the stamp (the store guard defends it; attach gating hides it
+    /// during the ride); a Tier B or absent card clears as before.
+    static func clearForRideStart() {
+        if let stored = loadCard(), isTierA(stored.payload) { return }
+        clear()
+    }
+
+    private static func loadRaw() -> [String: Any]? {
         if let url = fileURL, FileManager.default.fileExists(atPath: url.path) {
             guard let data = try? Data(contentsOf: url) else { return nil }
             return decode(data)
@@ -504,6 +605,61 @@ enum TripSummaryStore {
             try? FileManager.default.removeItem(at: url)
         }
         UserDefaults.standard.removeObject(forKey: key)
+    }
+}
+
+/// v89 (P3): one-slot durable pending trip record. writeTripRecord
+/// persists the frozen record here BEFORE its PUT and clears the
+/// slot only on HTTP 200, so a process death mid-PUT can no longer
+/// lose the ride's record permanently (tripWritten is already
+/// persisted by then, and reconcile skips written rides). The retry
+/// re-PUTs the identical record under the same rideId — idempotent.
+/// The stored base/path ride along because the ride that produced
+/// the record may be gone by retry time; they live only in this
+/// app-private file and are never logged.
+enum TripPendingStore {
+    private static let key = "stcecilia_trip_pending"
+
+    private static var fileURL: URL? {
+        guard let dir = try? FileManager.default.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true) else { return nil }
+        return dir.appendingPathComponent(key + ".json")
+    }
+
+    static func save(rideId: String, base: String, path: String, payload: [String: Any]) {
+        let rec: [String: Any] = [
+            "rideId": rideId,
+            "base": base,
+            "path": path,
+            "payload": payload
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: rec),
+              let url = fileURL else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    static func load() -> (rideId: String, base: String, path: String, payload: [String: Any])? {
+        guard let url = fileURL,
+              let data = try? Data(contentsOf: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rideId = obj["rideId"] as? String, !rideId.isEmpty,
+              let base = obj["base"] as? String, !base.isEmpty,
+              let path = obj["path"] as? String, !path.isEmpty,
+              let payload = obj["payload"] as? [String: Any] else {
+            return nil
+        }
+        return (rideId, base, path, payload)
+    }
+
+    /// Clears the slot only when it still holds this ride's record —
+    /// a late 200 for an older ride must not clear a newer pending.
+    static func clear(rideId: String) {
+        if let pending = load(), pending.rideId == rideId, let url = fileURL {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 }
 
