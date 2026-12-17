@@ -1423,13 +1423,22 @@ final class LocationTracker: NSObject {
         // v88: the frozen trip record rides the snapshot — the driver
         // page renders its Trip Summary card from this exact payload
         // (the same object the followers render from trips/).
-        // v89 (P1): attach only when no ride is active. A Tier A
-        // card now survives ride starts (tier-aware clear), and
-        // without this gate it would render throughout the next
-        // live ride; the got-off reveal (D9) is preserved because
-        // an ended snapshot is served with active=false.
-        if !active, let rec = TripSummaryStore.load() {
-            snap["tripSummary"] = rec
+        // v89 (P1): attach when no ride is active, or when the
+        // stored payload is this ride's own (endTs at/after its
+        // stamp). A Tier A card now survives ride starts
+        // (tier-aware clear), and without this gate it would render
+        // throughout the next live ride. The own-ride arm is the
+        // walk-home got-off reveal (D9): walk-phase snapshots are
+        // active=true, and the card frozen at the got-off must ride
+        // them so the phone reveals simultaneously with the
+        // follower. A retained previous-ride card (endTs before
+        // this ride's stamp) stays gated; the page applies the
+        // same discriminator when rendering.
+        if let rec = TripSummaryStore.load() {
+            let endTs = (rec["endTs"] as? NSNumber)?.intValue ?? 0
+            if !active || (r.startedAt != 0 && endTs >= r.startedAt) {
+                snap["tripSummary"] = rec
+            }
         }
         return snap
     }

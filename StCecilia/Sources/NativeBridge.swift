@@ -84,31 +84,26 @@ final class NativeBridge {
           var r = call('downloadLogsPresent', filename);
           return (typeof r === 'string') ? r : '';
         },
-        logUpload: function(metaJson, bodyJson) {
-          // v89: hand the composed slot record to native for a
-          // background URLSession upload (the page fetch dies when
-          // iOS suspends the app at a ride ending). Same chunked
-          // pattern as downloadLogs; chunks are surrogate-safe
-          // (never split a UTF-16 pair) and the meta carries the
-          // body's UTF-8 byte count for native's commit check.
-          // Returns 'started' | 'duplicate' | 'error'; the page
-          // falls back to its fetch path on 'error'.
-          var meta;
-          try { meta = JSON.parse(metaJson); } catch (e) { return 'error'; }
-          if (!meta || typeof bodyJson !== 'string') return 'error';
-          try { meta.bodyBytes = new TextEncoder().encode(bodyJson).length; } catch (e) { return 'error'; }
-          if (call('logUploadBegin', JSON.stringify(meta)) !== true) return 'error';
-          var CH = 24000;
-          var pos = 0;
-          while (pos < bodyJson.length) {
-            var end = Math.min(bodyJson.length, pos + CH);
-            if (end < bodyJson.length) {
-              var c = bodyJson.charCodeAt(end - 1);
-              if (c >= 0xD800 && c <= 0xDBFF) end -= 1;
-            }
-            if (call('logUploadChunk', bodyJson.slice(pos, end)) !== true) return 'error';
-            pos = end;
-          }
+        // v89: granular handoff for the native background log upload
+        // (the page fetch dies when iOS suspends the app at a ride
+        // ending). The page feature-detects these three methods,
+        // composes the slot record, and streams it in surrogate-safe
+        // chunks; the meta carries the body's UTF-8 byte count for
+        // native's commit check. Begin: true (proceed) | 'duplicate'
+        // (a committed upload already owns this settleId; the page
+        // marks in-flight and sends nothing further) | false (invalid
+        // meta or IO failure; the page falls back to its fetch).
+        // Chunk: true | false. Commit: 'started' | 'duplicate' |
+        // 'error'. A null bridge response normalizes to the failure
+        // value so the page never proceeds on a dead bridge.
+        logUploadBegin: function(metaJson) {
+          var r = call('logUploadBegin', metaJson);
+          return (r === true || r === 'duplicate') ? r : false;
+        },
+        logUploadChunk: function(chunk) {
+          return call('logUploadChunk', chunk) === true;
+        },
+        logUploadCommit: function() {
           var r = call('logUploadCommit');
           return (typeof r === 'string') ? r : 'error';
         },

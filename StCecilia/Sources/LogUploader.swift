@@ -14,17 +14,22 @@ import Foundation
 /// suspension. The slot format is unchanged — the same record JSON
 /// the page PUTs today, whole-record overwrite per send.
 ///
-/// Page contract (bridge methods in NativeBridge):
-///   logUploadBegin(metaJson) -> Bool
+/// Page contract (bridge methods in NativeBridge; the page
+/// feature-detects and calls the granular handoff directly):
+///   logUploadBegin(metaJson) -> true | "duplicate" | false
 ///   logUploadChunk(text) -> Bool
 ///   logUploadCommit() -> "started" | "duplicate" | "error"
 ///   getPendingLogOutcomes() -> [outcome]
 ///   ackLogOutcome(settleId) -> Bool
 ///   cancelPendingLogUploads() -> Bool
-/// The shim wraps begin/chunk/commit as
-/// NativeBridge.logUpload(metaJson, bodyJson). Meta (page -> native):
-/// {settleId, slotUrl, sentAt, reasons[], rideId, reqAt, bodyBytes};
-/// bodyBytes is the body's UTF-8 byte count, added by the shim.
+/// Begin "duplicate": a committed upload already owns this
+/// settleId — the page marks in-flight and sends nothing further
+/// (a fetch fallback would re-send the same record and could mint
+/// a spurious FAILED line). Begin false: invalid meta or IO
+/// failure — the page falls back to its fetch path. Meta (page ->
+/// native): {settleId, slotUrl, sentAt, reasons[], rideId, reqAt,
+/// bodyBytes}; bodyBytes is the body's UTF-8 byte count, computed
+/// page-side.
 /// Outcome (native -> page): {settleId, ok, httpStatus, reasons[],
 /// rideId (null when none), reqAt, sentAt, completedAt}. Native
 /// nudges the page with nativeLogSendOutcome() when an outcome lands.
@@ -288,8 +293,12 @@ final class LogUploader: NSObject {
 
     // MARK: - Bridge API (synchronous; called from NativeBridge)
 
-    func begin(metaJson: String?) -> Bool {
-        return queue.sync {
+    /// true — handoff open, stream chunks. "duplicate" — a committed
+    /// upload already owns this settleId; the page marks in-flight
+    /// and sends nothing further. false — invalid meta or IO
+    /// failure; the page falls back to its fetch path.
+    func begin(metaJson: String?) -> Any {
+        return queue.sync { () -> Any in
             discardHandoff()
             guard let metaJson = metaJson,
                   let data = metaJson.data(using: .utf8),
@@ -303,9 +312,11 @@ final class LogUploader: NSObject {
             meta.state = "queued"
             // A committed upload already owns this settleId's files
             // (its body may be mid-transfer): never truncate them.
-            // Refuse the handoff; the page falls back to fetch.
+            // Report "duplicate", not a refusal: the page marks
+            // in-flight and sends nothing further — a fetch fallback
+            // would re-send the same record.
             if loadMetas().contains(where: { $0.committed && $0.settleId == meta.settleId }) {
-                return false
+                return "duplicate"
             }
             guard let mURL = metaURL(meta.settleId), let bURL = bodyURL(meta.settleId),
                   writeJSON(meta.toJSON(), to: mURL) else { return false }
